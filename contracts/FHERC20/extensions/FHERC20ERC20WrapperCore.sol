@@ -50,6 +50,13 @@ abstract contract FHERC20ERC20WrapperCore is FHERC20Core, IFHERC20ERC20Wrapper, 
     }
 
     error FHERC20TotalSupplyOverflow();
+    /// @dev `provenBalance` is not a balance handle `holder` has held since its last decrease.
+    error FHERC20StaleBalanceProof(address holder, euint64 provenBalance);
+    /// @dev Attestation verification is not wired up yet (see {_checkLteAttestation}).
+    error FHERC20AttestationUnavailable();
+
+    /// @dev Emitted when `amount` is burned from `from` and paid out to `to` in one transaction.
+    event UnshieldedWithProof(address indexed from, address indexed to, uint64 amount);
 
     /// @dev Plain `internal` — the host guards one-time setup (constructor or OZ initializer).
     function __FHERC20ERC20WrapperCore_init(IERC20 underlying_) internal {
@@ -129,6 +136,57 @@ abstract contract FHERC20ERC20WrapperCore is FHERC20Core, IFHERC20ERC20Wrapper, 
     ) public virtual nonReentrant returns (sharedEuint64) {
         euint64 amount = FHE.receiveEuint64Param(sharedAmount);
         return FHE.shareEuint64(_unshield(from, to, amount), msg.sender);
+    }
+
+    /**
+     * @dev Single-transaction unshield: burns `amount` from `from` and pays `amount * rate()`
+     * underlying to `to` immediately — no pending claim, no decryption round-trip.
+     *
+     * What makes that safe is `proof`: a CoFHE attestation that `amount <= provenBalance`, obtained
+     * off-chain by `from` (who must have ACL access to `provenBalance`). `provenBalance` need not be
+     * `from`'s CURRENT balance handle — any handle `from` has held since its last decrease is a lower
+     * bound on the current balance (see {TrackedEuint64}), so incoming transfers between
+     * attesting and sending do not invalidate the proof. Spending it does: the burn below lowers
+     * the balance, which drops every earlier lower bound, so the same proof cannot be used twice.
+     *
+     * The caller must be `from` or an operator for `from`.
+     *
+     * NOTE: the attestation is the ONLY solvency check on the payout. The burn still saturates
+     * (it burns 0 if the balance is short), but the payout is in plaintext and has already been
+     * decided by then — a wrong attestation pays out against a zero burn.
+     */
+    function unshieldWithProof(
+        address from,
+        address to,
+        uint64 amount,
+        euint64 provenBalance,
+        bytes calldata proof
+    ) public virtual nonReentrant {
+        if (to == address(0)) revert FHERC20InvalidReceiver(to);
+        if (!isOperator(from, msg.sender)) revert FHERC20UnauthorizedSpender(from, msg.sender);
+
+        if (!isBalanceLowerBound(from, provenBalance)) revert FHERC20StaleBalanceProof(from, provenBalance);
+        _checkLteAttestation(amount, provenBalance, proof);
+
+        _burn(from, FHE.asEuint64(amount));
+        SafeERC20.safeTransfer(IERC20(underlying()), to, uint256(amount) * rate());
+
+        emit UnshieldedWithProof(from, to, amount);
+    }
+
+    /**
+     * @dev STUB. Must revert unless `proof` is a valid CoFHE attestation of
+     * `plaintext(amount) <= balance`. CoFHE has no production attester yet, so this reverts
+     * unconditionally and {unshieldWithProof} is unusable until it is wired up — expected to become
+     * a single call along the lines of `FHE.checkLteProof(amount, FHE.unwrap(balance), proof)`.
+     *
+     * `virtual` so a test harness can substitute a mock attester.
+     */
+    function _checkLteAttestation(uint64 amount, euint64 balance, bytes calldata proof) internal view virtual {
+        amount;
+        balance;
+        proof;
+        revert FHERC20AttestationUnavailable();
     }
 
     /**

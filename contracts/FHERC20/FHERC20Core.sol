@@ -7,6 +7,7 @@ import { ReentrancyGuardTransient } from "@openzeppelin/contracts/utils/Reentran
 import { IFHERC20, IERC7984 } from "../interfaces/IFHERC20.sol";
 import { FHESafeMath } from "../utils/FHESafeMath.sol";
 import { FHERC20Utils } from "./utils/FHERC20Utils.sol";
+import { TrackedEuint64 } from "../utils/TrackedEuint64.sol";
 import { FHERC20InvalidReceiver, FHERC20InvalidSender, FHERC20UnauthorizedSpender, FHERC20ZeroBalance, FHERC20UnauthorizedUseOfEncryptedAmount, FHERC20IncompatibleFunction, FHERC20ReceiverMovedBalance, InvalidDecryptionProof } from "./utils/FHERC20Errors.sol";
 
 /**
@@ -35,7 +36,9 @@ import { FHERC20InvalidReceiver, FHERC20InvalidSender, FHERC20UnauthorizedSpende
 abstract contract FHERC20Core is IFHERC20, ReentrancyGuardTransient {
     /// @custom:storage-location erc7201:fherc20.storage.FHERC20
     struct FHERC20Storage {
-        mapping(address account => euint64) _balances;
+        // Retyped from `euint64`: the handle stays in the same slot (see {TrackedEuint64}), so
+        // existing proxies keep their balances across the upgrade.
+        mapping(address account => TrackedEuint64) _balances;
         mapping(address account => mapping(address spender => uint48)) _operators;
         euint64 _totalSupply;
         string _name;
@@ -173,7 +176,39 @@ abstract contract FHERC20Core is IFHERC20, ReentrancyGuardTransient {
 
     /// @inheritdoc IERC7984
     function confidentialBalanceOf(address account) public view virtual returns (euint64) {
-        return _getFHERC20Storage()._balances[account];
+        return _getFHERC20Storage()._balances[account].value;
+    }
+
+    // =========================================================================
+    //  Attestable balances (see {TrackedEuint64} / {TrackedHandle})
+    //
+    //  Anyone can raise an account's balance; only the account (or its operator) can lower it.
+    //  So LOWER-bound handles — the ones `amount <= balance` proofs are made against — can only
+    //  be invalidated by the account itself, while UPPER-bound and EXACT handles are invalidated
+    //  by any incoming transfer, including a 0-value one from a stranger.
+    // =========================================================================
+
+    /// @notice Whether `handle` is a balance `account` has held since its last DECREASE — a value
+    /// its current balance is at least. Proofs of `x <= balance` / `x < balance` may use it.
+    function isBalanceLowerBound(address account, euint64 handle) public view virtual returns (bool) {
+        return _getFHERC20Storage()._balances[account].isLowerBound(handle);
+    }
+
+    /// @notice Whether `handle` is a balance `account` has held since its last INCREASE — a value
+    /// its current balance is at most. Proofs of `x >= balance` / `x > balance` may use it.
+    function isBalanceUpperBound(address account, euint64 handle) public view virtual returns (bool) {
+        return _getFHERC20Storage()._balances[account].isUpperBound(handle);
+    }
+
+    /// @notice Whether `handle` is known to equal `account`'s current balance. Proofs of
+    /// `x == balance` / `x != balance` may use it.
+    function isBalanceExact(address account, euint64 handle) public view virtual returns (bool) {
+        return _getFHERC20Storage()._balances[account].isExact(handle);
+    }
+
+    /// @notice How many times `account`'s balance has decreased and increased.
+    function balanceChangeCounts(address account) public view virtual returns (uint64 decreases, uint64 increases) {
+        return _getFHERC20Storage()._balances[account].changeCounts();
     }
 
     /// @inheritdoc IERC7984
@@ -356,16 +391,52 @@ abstract contract FHERC20Core is IFHERC20, ReentrancyGuardTransient {
     ) internal returns (euint64 transferred) {
         euint64 sent = _transfer(from, to, amount);
 
-        bytes32 balanceBefore = FHE.unwrap(_getFHERC20Storage()._balances[to]);
+        bytes32 balanceBefore = FHE.unwrap(_getFHERC20Storage()._balances[to].value);
 
         ebool success = FHERC20Utils.checkOnTransferReceived(msg.sender, from, to, sent, data);
 
-        if (FHE.unwrap(_getFHERC20Storage()._balances[to]) != balanceBefore) {
+        if (FHE.unwrap(_getFHERC20Storage()._balances[to].value) != balanceBefore) {
             revert FHERC20ReceiverMovedBalance(to);
         }
 
-        euint64 refund = _update(to, from, FHE.select(success, FHE.asEuint64(0), sent));
-        transferred = FHE.sub(sent, refund);
+        transferred = FHE.sub(sent, _refundUnless(success, from, to, sent));
+    }
+
+    /**
+     * @dev Second half of a transfer-and-call: unless `accepted`, takes `sent` back from `to` and
+     * returns it to `from`. Returns the encrypted amount refunded (`sent` or 0).
+     *
+     * `to`'s side is an UNDO of the credit it just received, not a fresh decrease — see
+     * {TrackedEuint64-undoIf}. A decrease would drop every lower bound on `to`'s balance, and since
+     * this runs on every transfer-and-call whatever the amount and whatever the answer, anyone
+     * could use one to invalidate the recipient's `amount <= balance` proofs.
+     *
+     * NOTE: this moves balances directly rather than through {_update}, so an override of
+     * {_update} does not observe refunds. Events and indicators are kept identical to what
+     * `_update(to, from, refund)` produced.
+     */
+    function _refundUnless(ebool accepted, address from, address to, euint64 sent) private returns (euint64 refund) {
+        FHERC20Storage storage $ = _getFHERC20Storage();
+
+        euint64 ptr = $._balances[to].undoIf(FHE.not(accepted));
+        FHE.allowThis(ptr);
+        FHE.allow(ptr, to);
+        $._indicatedBalances[to] = _decrementIndicator($._indicatedBalances[to]);
+
+        refund = FHE.select(accepted, FHE.asEuint64(0), sent);
+
+        // Unchecked is safe: `from` was debited `sent` earlier in this call and `refund <= sent`.
+        ptr = $._balances[from].increaseUnchecked(refund);
+        FHE.allowThis(ptr);
+        FHE.allow(ptr, from);
+        $._indicatedBalances[from] = _incrementIndicator($._indicatedBalances[from]);
+
+        FHE.allow(refund, to);
+        FHE.allow(refund, from);
+        FHE.allowThis(refund);
+
+        emit Transfer(to, from, uint256(_INDICATOR_TRANSFER) * $._indicatorTick);
+        emit ConfidentialTransfer(to, from, refund);
     }
 
     function _incrementIndicator(uint32 current) internal pure returns (uint32) {
@@ -389,12 +460,11 @@ abstract contract FHERC20Core is IFHERC20, ReentrancyGuardTransient {
             $._totalSupply = ptr;
             $._indicatedTotalSupply = _incrementIndicator($._indicatedTotalSupply);
         } else {
-            euint64 fromBalance = $._balances[from];
-            if (!FHE.isInitialized(fromBalance)) revert FHERC20ZeroBalance(from);
-            (success, ptr) = FHESafeMath.tryDecrease(fromBalance, amount);
+            TrackedEuint64 storage fromBalance = $._balances[from];
+            if (!FHE.isInitialized(fromBalance.value)) revert FHERC20ZeroBalance(from);
+            (success, ptr) = fromBalance.tryDecrease(amount);
             FHE.allowThis(ptr);
             FHE.allow(ptr, from);
-            $._balances[from] = ptr;
             $._indicatedBalances[from] = _decrementIndicator($._indicatedBalances[from]);
         }
 
@@ -406,10 +476,11 @@ abstract contract FHERC20Core is IFHERC20, ReentrancyGuardTransient {
             $._totalSupply = ptr;
             $._indicatedTotalSupply = _decrementIndicator($._indicatedTotalSupply);
         } else {
-            ptr = FHE.add($._balances[to], transferred);
+            // Unchecked is safe: `_totalSupply` is overflow-checked on mint, and no balance can
+            // exceed the total supply.
+            ptr = $._balances[to].increaseUnchecked(transferred);
             FHE.allowThis(ptr);
             FHE.allow(ptr, to);
-            $._balances[to] = ptr;
             $._indicatedBalances[to] = _incrementIndicator($._indicatedBalances[to]);
         }
 
