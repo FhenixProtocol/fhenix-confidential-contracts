@@ -9,7 +9,7 @@ on:
   pull_request:
     paths:
       - "**/pnpm-lock.yaml"
-      - .github/workflows/vuln-scan.yml
+      - .github/workflows/**
 
 permissions:
   contents: read
@@ -27,4 +27,4 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@81abcafba7bc47a6bcba956f6874215626771797
+      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@ef44410380f4c4ffec4441b748bed8e173234888
