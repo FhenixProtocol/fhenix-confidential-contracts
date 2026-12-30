@@ -27,4 +27,4 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@ef44410380f4c4ffec4441b748bed8e173234888
+      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@5bef977daa7c8067e22fa3b06f7664a56dd3162c
