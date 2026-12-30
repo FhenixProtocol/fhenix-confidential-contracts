@@ -1,5 +1,6 @@
 # Critical and high vulnerabilities in our dependencies and base images. Read them in the run's summary.
-# A pull request shows only what it adds. It fails only when a scan cannot run, never on what it finds.
+# A pull request shows only what it adds. It fails only when a scan cannot run or Slack
+# cannot be told, never on what it finds.
 name: Vulnerability scan
 
 on:
@@ -27,4 +28,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@5bef977daa7c8067e22fa3b06f7664a56dd3162c
+      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@6310e37550ad0e63ee553f6b1081c55dab32d5c8
+        with:
+          slack-webhook: ${{ secrets.SLACK_SECURITY_WEBHOOK_URL }}
