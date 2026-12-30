@@ -1,0 +1,33 @@
+# Critical and high vulnerabilities in our dependencies and base images. Read them in the run's summary.
+# A pull request shows only what it adds. It fails only when a scan cannot run or Slack
+# cannot be told, never on what it finds.
+name: Vulnerability scan
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "**/pnpm-lock.yaml"
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@71507ac3c0fc4b8883cdfd4767055122159c0f87
+        with:
+          slack-webhook: ${{ secrets.SLACK_SECURITY_WEBHOOK_URL }}
