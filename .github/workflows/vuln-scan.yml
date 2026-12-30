@@ -28,6 +28,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@6310e37550ad0e63ee553f6b1081c55dab32d5c8
+      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@71507ac3c0fc4b8883cdfd4767055122159c0f87
         with:
           slack-webhook: ${{ secrets.SLACK_SECURITY_WEBHOOK_URL }}
